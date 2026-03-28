@@ -16,23 +16,20 @@ serve(async (req) => {
     let paperText = "";
 
     if (pdfBase64) {
-      // Decode base64 PDF and extract text
       const pdfBytes = Uint8Array.from(atob(pdfBase64), c => c.charCodeAt(0));
       paperText = extractTextFromPDF(pdfBytes);
     } else if (url) {
-      // For URL-based input, instruct AI to work with the URL
-      paperText = `[User provided URL: ${url}] Please analyze this paper based on common knowledge about papers from this source.`;
+      // Try to fetch the paper content from URL
+      paperText = await fetchPaperFromUrl(url);
     }
 
     if (!paperText || paperText.length < 50) {
-      // If PDF text extraction yielded little, use a simpler approach
-      paperText = paperText || "Unable to extract text from PDF.";
+      paperText = paperText || "Unable to extract sufficient text.";
     }
 
-    // Truncate to fit in context window
-    const truncatedText = paperText.slice(0, 15000);
+    const truncatedText = paperText.slice(0, 30000);
 
-    // Call AI to analyze and summarize
+    // Use tool calling for structured output
     const response = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
       method: "POST",
       headers: {
@@ -44,58 +41,94 @@ serve(async (req) => {
         messages: [
           {
             role: "system",
-            content: `You are an expert academic paper analyzer. Given the text of a research paper, you must return a JSON object with this exact structure:
-
-{
-  "paperData": {
-    "title": "paper title",
-    "authors": ["author1", "author2"],
-    "fullText": "first 500 chars of the paper text",
-    "sections": [
-      {"title": "Abstract", "content": "...", "type": "abstract"},
-      {"title": "Introduction", "content": "...", "type": "introduction"},
-      {"title": "Methods", "content": "...", "type": "methods"},
-      {"title": "Results", "content": "...", "type": "results"},
-      {"title": "Discussion", "content": "...", "type": "discussion"},
-      {"title": "Conclusion", "content": "...", "type": "conclusion"}
-    ]
-  },
-  "summaries": {
-    "tldr": {"text": "5-7 line summary"},
-    "bullets": {
-      "contributions": ["contribution 1", "contribution 2"],
-      "methods": ["method 1"],
-      "results": ["result 1"],
-      "applications": ["application 1"]
-    },
-    "sections": [
-      {"sectionTitle": "Introduction", "summary": "..."},
-      {"sectionTitle": "Methods", "summary": "..."},
-      {"sectionTitle": "Results", "summary": "..."},
-      {"sectionTitle": "Conclusion", "summary": "..."}
-    ]
-  },
-  "insights": [
-    {"type": "method", "value": "CNN", "context": "Used for image classification"},
-    {"type": "dataset", "value": "ImageNet"},
-    {"type": "finding", "value": "95% accuracy achieved"},
-    {"type": "term", "value": "transfer learning"}
-  ],
-  "confidenceScore": 0.85
-}
-
-Rules:
-- Preserve exact numbers, results, and claims from the paper
-- Do not hallucinate or add information not in the paper
-- If a section is not found, omit it
-- The confidence score should reflect how well you could extract and summarize (0-1)
-- Return ONLY valid JSON, no markdown code blocks`
+            content: `You are an expert academic paper analyzer. Analyze the given research paper text thoroughly. Preserve exact numbers, results, and claims. Do not hallucinate. If a section is missing, omit it. The confidence score (0-1) should reflect extraction quality.`
           },
           {
             role: "user",
             content: `Analyze this research paper:\n\n${truncatedText}`
           }
         ],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "return_analysis",
+              description: "Return the structured analysis of the research paper",
+              parameters: {
+                type: "object",
+                properties: {
+                  paperData: {
+                    type: "object",
+                    properties: {
+                      title: { type: "string" },
+                      authors: { type: "array", items: { type: "string" } },
+                      sections: {
+                        type: "array",
+                        items: {
+                          type: "object",
+                          properties: {
+                            title: { type: "string" },
+                            content: { type: "string" },
+                            type: { type: "string", enum: ["abstract", "introduction", "methods", "results", "discussion", "conclusion", "other"] }
+                          },
+                          required: ["title", "content", "type"]
+                        }
+                      }
+                    },
+                    required: ["title", "authors", "sections"]
+                  },
+                  summaries: {
+                    type: "object",
+                    properties: {
+                      tldr: {
+                        type: "object",
+                        properties: { text: { type: "string" } },
+                        required: ["text"]
+                      },
+                      bullets: {
+                        type: "object",
+                        properties: {
+                          contributions: { type: "array", items: { type: "string" } },
+                          methods: { type: "array", items: { type: "string" } },
+                          results: { type: "array", items: { type: "string" } },
+                          applications: { type: "array", items: { type: "string" } }
+                        },
+                        required: ["contributions", "methods", "results", "applications"]
+                      },
+                      sections: {
+                        type: "array",
+                        items: {
+                          type: "object",
+                          properties: {
+                            sectionTitle: { type: "string" },
+                            summary: { type: "string" }
+                          },
+                          required: ["sectionTitle", "summary"]
+                        }
+                      }
+                    },
+                    required: ["tldr", "bullets", "sections"]
+                  },
+                  insights: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        type: { type: "string", enum: ["method", "dataset", "finding", "term"] },
+                        value: { type: "string" },
+                        context: { type: "string" }
+                      },
+                      required: ["type", "value", "context"]
+                    }
+                  },
+                  confidenceScore: { type: "number" }
+                },
+                required: ["paperData", "summaries", "insights", "confidenceScore"]
+              }
+            }
+          }
+        ],
+        tool_choice: { type: "function", function: { name: "return_analysis" } },
         temperature: 0.1,
       }),
     });
@@ -107,7 +140,7 @@ Rules:
         });
       }
       if (response.status === 402) {
-        return new Response(JSON.stringify({ error: "AI credits exhausted. Please add funds in Settings > Workspace > Usage." }), {
+        return new Response(JSON.stringify({ error: "AI credits exhausted." }), {
           status: 402, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
@@ -117,22 +150,26 @@ Rules:
     }
 
     const aiResult = await response.json();
-    let content = aiResult.choices?.[0]?.message?.content || "";
     
-    // Clean potential markdown wrapping
-    content = content.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-    
+    // Extract from tool call response
+    const toolCall = aiResult.choices?.[0]?.message?.tool_calls?.[0];
     let parsed;
-    try {
+    
+    if (toolCall) {
+      const args = typeof toolCall.function.arguments === 'string' 
+        ? JSON.parse(toolCall.function.arguments) 
+        : toolCall.function.arguments;
+      parsed = args;
+    } else {
+      // Fallback: try parsing content directly
+      let content = aiResult.choices?.[0]?.message?.content || "";
+      content = content.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
       parsed = JSON.parse(content);
-    } catch {
-      console.error("Failed to parse AI response:", content.slice(0, 500));
-      throw new Error("Failed to parse AI analysis results");
     }
 
     // Ensure fullText is populated
     if (parsed.paperData) {
-      parsed.paperData.fullText = truncatedText.slice(0, 500);
+      parsed.paperData.fullText = truncatedText;
     }
 
     return new Response(JSON.stringify(parsed), {
@@ -147,27 +184,106 @@ Rules:
   }
 });
 
+async function fetchPaperFromUrl(url: string): Promise<string> {
+  try {
+    // Handle arXiv URLs - convert to abstract page or HTML
+    let fetchUrl = url;
+    
+    if (url.includes('arxiv.org/abs/')) {
+      // Try fetching the HTML abstract page
+      const absUrl = url.replace('/pdf/', '/abs/').replace('.pdf', '');
+      const resp = await fetch(absUrl, {
+        headers: { 'User-Agent': 'PaperLens/1.0' }
+      });
+      if (resp.ok) {
+        const html = await resp.text();
+        return extractTextFromHtml(html, url);
+      }
+    }
+    
+    if (url.includes('arxiv.org/pdf/')) {
+      // Convert PDF URL to abstract URL
+      const id = url.match(/(\d+\.\d+)/)?.[1];
+      if (id) {
+        const absResp = await fetch(`https://arxiv.org/abs/${id}`, {
+          headers: { 'User-Agent': 'PaperLens/1.0' }
+        });
+        if (absResp.ok) {
+          const html = await absResp.text();
+          return extractTextFromHtml(html, url);
+        }
+      }
+    }
+
+    // Handle DOI URLs
+    if (url.includes('doi.org/')) {
+      const resp = await fetch(url, {
+        headers: { 'Accept': 'text/html', 'User-Agent': 'PaperLens/1.0' },
+        redirect: 'follow',
+      });
+      if (resp.ok) {
+        const html = await resp.text();
+        return extractTextFromHtml(html, url);
+      }
+    }
+
+    // Generic URL fetch
+    const resp = await fetch(fetchUrl, {
+      headers: { 'User-Agent': 'PaperLens/1.0' }
+    });
+    if (resp.ok) {
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.includes('text/html')) {
+        const html = await resp.text();
+        return extractTextFromHtml(html, url);
+      }
+      // If it's a PDF, we can't easily parse it server-side without a library
+      return `Paper from URL: ${url}. The system fetched the URL but received a PDF binary. Please upload the PDF file directly for better text extraction.`;
+    }
+    
+    return `Paper URL: ${url}. Unable to fetch content. Please provide the paper context.`;
+  } catch (e) {
+    console.error("URL fetch error:", e);
+    return `Paper URL: ${url}. Failed to retrieve content from this URL.`;
+  }
+}
+
+function extractTextFromHtml(html: string, url: string): string {
+  // Remove scripts, styles, and tags
+  let text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<nav[\s\S]*?<\/nav>/gi, '')
+    .replace(/<header[\s\S]*?<\/header>/gi, '')
+    .replace(/<footer[\s\S]*?<\/footer>/gi, '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#?\w+;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  
+  // Prefix with source URL for context
+  return `Source: ${url}\n\n${text}`;
+}
+
 function extractTextFromPDF(pdfBytes: Uint8Array): string {
-  // Basic PDF text extraction - handles simple PDFs
-  // Converts binary to string and extracts text between BT/ET markers
   try {
     const text: string[] = [];
     const decoder = new TextDecoder("latin1");
     const raw = decoder.decode(pdfBytes);
 
-    // Extract text from PDF stream objects
-    // Look for text between parentheses in BT...ET blocks
     const btEtRegex = /BT\s([\s\S]*?)ET/g;
     let match;
     while ((match = btEtRegex.exec(raw)) !== null) {
       const block = match[1];
-      // Extract text from Tj and TJ operators
       const tjRegex = /\(([^)]*)\)\s*Tj/g;
       let tjMatch;
       while ((tjMatch = tjRegex.exec(block)) !== null) {
         text.push(tjMatch[1]);
       }
-      // Extract from TJ arrays
       const tjArrayRegex = /\[([^\]]*)\]\s*TJ/g;
       let tjArrMatch;
       while ((tjArrMatch = tjArrayRegex.exec(block)) !== null) {
@@ -180,7 +296,6 @@ function extractTextFromPDF(pdfBytes: Uint8Array): string {
       }
     }
 
-    // Also try to find readable ASCII text chunks
     if (text.length < 10) {
       const asciiChunks = raw.match(/[A-Za-z][A-Za-z0-9\s.,;:!?'"()\-]{20,}/g) || [];
       text.push(...asciiChunks);
