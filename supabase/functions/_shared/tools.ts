@@ -1,0 +1,541 @@
+// Shared toolbox for the PaperLens AI Agent.
+// Each tool returns { success, data, error } so the agent can self-correct.
+
+const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY") || "";
+const AI_URL = "https://ai.gateway.lovable.dev/v1/chat/completions";
+
+export type ToolResult<T = unknown> = {
+  success: boolean;
+  data?: T;
+  error?: string;
+};
+
+async function callLLM(
+  messages: Array<{ role: string; content: string }>,
+  opts?: { tools?: any[]; tool_choice?: any; temperature?: number; model?: string }
+): Promise<any> {
+  const body: any = {
+    model: opts?.model ?? "google/gemini-3-flash-preview",
+    messages,
+    temperature: opts?.temperature ?? 0.2,
+  };
+  if (opts?.tools) body.tools = opts.tools;
+  if (opts?.tool_choice) body.tool_choice = opts.tool_choice;
+
+  const resp = await fetch(AI_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${LOVABLE_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new Error(`AI call failed (${resp.status}): ${text.slice(0, 200)}`);
+  }
+  return await resp.json();
+}
+
+// ---------- Tool 1: extract_pdf_text ----------
+export function extract_pdf_text(args: { pdfBase64: string }): ToolResult<{ text: string; chars: number }> {
+  try {
+    const pdfBytes = Uint8Array.from(atob(args.pdfBase64), (c) => c.charCodeAt(0));
+    const decoder = new TextDecoder("latin1");
+    const raw = decoder.decode(pdfBytes);
+    const text: string[] = [];
+
+    const btEtRegex = /BT\s([\s\S]*?)ET/g;
+    let m;
+    while ((m = btEtRegex.exec(raw)) !== null) {
+      const block = m[1];
+      const tj = /\(([^)]*)\)\s*Tj/g;
+      let mm;
+      while ((mm = tj.exec(block)) !== null) text.push(mm[1]);
+      const tjArr = /\[([^\]]*)\]\s*TJ/g;
+      let am;
+      while ((am = tjArr.exec(block)) !== null) {
+        const items = am[1];
+        const sr = /\(([^)]*)\)/g;
+        let sm;
+        while ((sm = sr.exec(items)) !== null) text.push(sm[1]);
+      }
+    }
+
+    if (text.length < 10) {
+      const ascii = raw.match(/[A-Za-z][A-Za-z0-9\s.,;:!?'"()\-]{20,}/g) || [];
+      text.push(...ascii);
+    }
+
+    const result = text.join(" ").replace(/\\n/g, "\n").replace(/\\r/g, "").replace(/\s+/g, " ").trim();
+    if (!result || result.length < 50) {
+      return { success: false, error: "Could not extract meaningful text from PDF." };
+    }
+    return { success: true, data: { text: result, chars: result.length } };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "PDF parse failed" };
+  }
+}
+
+// ---------- Tool 2: fetch_arxiv_paper ----------
+export async function fetch_arxiv_paper(args: { url: string }): Promise<ToolResult<{ text: string; arxivId: string }>> {
+  try {
+    const idMatch = args.url.match(/(\d{4}\.\d{4,5})/);
+    if (!idMatch) return { success: false, error: "Could not extract arXiv ID from URL" };
+    const arxivId = idMatch[1];
+    const resp = await fetch(`https://arxiv.org/abs/${arxivId}`, {
+      headers: { "User-Agent": "PaperLens/1.0" },
+    });
+    if (!resp.ok) return { success: false, error: `arXiv returned ${resp.status}` };
+    const html = await resp.text();
+    const text = stripHtml(html);
+    return { success: true, data: { text: `Source: ${args.url}\n\n${text}`, arxivId } };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "arXiv fetch failed" };
+  }
+}
+
+// ---------- Tool 3: fetch_doi_metadata ----------
+export async function fetch_doi_metadata(args: { doi: string }): Promise<ToolResult<{ text: string }>> {
+  try {
+    const doi = args.doi.replace(/^https?:\/\/(dx\.)?doi\.org\//, "");
+    const resp = await fetch(`https://api.crossref.org/works/${doi}`, {
+      headers: { "User-Agent": "PaperLens/1.0 (mailto:demo@paperlens.app)" },
+    });
+    if (!resp.ok) return { success: false, error: `Crossref returned ${resp.status}` };
+    const json = await resp.json();
+    const w = json.message;
+    const title = w.title?.[0] || "Untitled";
+    const abstract = (w.abstract || "").replace(/<[^>]+>/g, " ").trim();
+    const authors = (w.author || []).map((a: any) => `${a.given || ""} ${a.family || ""}`.trim()).join(", ");
+    const text = `Title: ${title}\nAuthors: ${authors}\nDOI: ${doi}\n\nAbstract:\n${abstract}`;
+    return { success: true, data: { text } };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "DOI fetch failed" };
+  }
+}
+
+// ---------- Tool 4: segment_sections ----------
+export async function segment_sections(args: { text: string }): Promise<ToolResult<any>> {
+  try {
+    const ai = await callLLM(
+      [
+        { role: "system", content: "You segment academic paper text into logical sections. Return clean section titles and content." },
+        { role: "user", content: `Segment this paper into sections:\n\n${args.text.slice(0, 25000)}` },
+      ],
+      {
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "return_sections",
+              parameters: {
+                type: "object",
+                properties: {
+                  title: { type: "string" },
+                  authors: { type: "array", items: { type: "string" } },
+                  sections: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        title: { type: "string" },
+                        content: { type: "string" },
+                        type: { type: "string", enum: ["abstract", "introduction", "methods", "results", "discussion", "conclusion", "other"] },
+                      },
+                      required: ["title", "content", "type"],
+                    },
+                  },
+                },
+                required: ["title", "authors", "sections"],
+              },
+            },
+          },
+        ],
+        tool_choice: { type: "function", function: { name: "return_sections" } },
+        temperature: 0.1,
+      }
+    );
+    const tc = ai.choices?.[0]?.message?.tool_calls?.[0];
+    if (!tc) return { success: false, error: "No tool call returned" };
+    const data = typeof tc.function.arguments === "string" ? JSON.parse(tc.function.arguments) : tc.function.arguments;
+    return { success: true, data };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "Segmentation failed" };
+  }
+}
+
+// ---------- Tool 5: summarize_section ----------
+export async function summarize_section(args: { sectionTitle: string; sectionText: string }): Promise<ToolResult<{ summary: string }>> {
+  try {
+    const ai = await callLLM(
+      [
+        { role: "system", content: "Summarize a single paper section in 2-4 concise sentences. Preserve numbers and exact claims." },
+        { role: "user", content: `Section: ${args.sectionTitle}\n\n${args.sectionText.slice(0, 4000)}` },
+      ],
+      { temperature: 0.2 }
+    );
+    return { success: true, data: { summary: ai.choices?.[0]?.message?.content || "" } };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "Summarize failed" };
+  }
+}
+
+// ---------- Tool 6: extract_entities ----------
+export async function extract_entities(args: { text: string }): Promise<ToolResult<any>> {
+  try {
+    const ai = await callLLM(
+      [
+        { role: "system", content: "Extract methods, datasets, key findings, and key terms from a research paper." },
+        { role: "user", content: `Extract entities from:\n\n${args.text.slice(0, 15000)}` },
+      ],
+      {
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "return_entities",
+              parameters: {
+                type: "object",
+                properties: {
+                  insights: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        type: { type: "string", enum: ["method", "dataset", "finding", "term"] },
+                        value: { type: "string" },
+                        context: { type: "string" },
+                      },
+                      required: ["type", "value", "context"],
+                    },
+                  },
+                },
+                required: ["insights"],
+              },
+            },
+          },
+        ],
+        tool_choice: { type: "function", function: { name: "return_entities" } },
+        temperature: 0.1,
+      }
+    );
+    const tc = ai.choices?.[0]?.message?.tool_calls?.[0];
+    if (!tc) return { success: false, error: "No tool call returned" };
+    const data = typeof tc.function.arguments === "string" ? JSON.parse(tc.function.arguments) : tc.function.arguments;
+    return { success: true, data };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "Entity extraction failed" };
+  }
+}
+
+// ---------- Tool 7: generate_tldr ----------
+export async function generate_tldr(args: { text: string }): Promise<ToolResult<{ text: string }>> {
+  try {
+    const ai = await callLLM(
+      [
+        { role: "system", content: "Write a 5-7 line TL;DR summary of an academic paper. Plain language, preserve key numbers and claims." },
+        { role: "user", content: `Paper:\n\n${args.text.slice(0, 12000)}` },
+      ],
+      { temperature: 0.3 }
+    );
+    return { success: true, data: { text: ai.choices?.[0]?.message?.content || "" } };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "TL;DR failed" };
+  }
+}
+
+// ---------- Tool 8: generate_bullets ----------
+export async function generate_bullets(args: { text: string }): Promise<ToolResult<any>> {
+  try {
+    const ai = await callLLM(
+      [
+        { role: "system", content: "Extract structured bullet-point summary from a paper." },
+        { role: "user", content: `Paper:\n\n${args.text.slice(0, 12000)}` },
+      ],
+      {
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "return_bullets",
+              parameters: {
+                type: "object",
+                properties: {
+                  contributions: { type: "array", items: { type: "string" } },
+                  methods: { type: "array", items: { type: "string" } },
+                  results: { type: "array", items: { type: "string" } },
+                  applications: { type: "array", items: { type: "string" } },
+                },
+                required: ["contributions", "methods", "results", "applications"],
+              },
+            },
+          },
+        ],
+        tool_choice: { type: "function", function: { name: "return_bullets" } },
+        temperature: 0.2,
+      }
+    );
+    const tc = ai.choices?.[0]?.message?.tool_calls?.[0];
+    if (!tc) return { success: false, error: "No tool call returned" };
+    const data = typeof tc.function.arguments === "string" ? JSON.parse(tc.function.arguments) : tc.function.arguments;
+    return { success: true, data };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "Bullets failed" };
+  }
+}
+
+// ---------- Tool 9: verify_claims ----------
+export async function verify_claims(args: { sourceText: string; summary: string }): Promise<ToolResult<{ score: number; issues: string[] }>> {
+  try {
+    const ai = await callLLM(
+      [
+        { role: "system", content: "You verify whether a summary is faithful to source text. Return a confidence score (0-1) and any issues (claims in summary not supported by source)." },
+        { role: "user", content: `SOURCE:\n${args.sourceText.slice(0, 10000)}\n\nSUMMARY:\n${args.summary}` },
+      ],
+      {
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "return_verification",
+              parameters: {
+                type: "object",
+                properties: {
+                  score: { type: "number" },
+                  issues: { type: "array", items: { type: "string" } },
+                },
+                required: ["score", "issues"],
+              },
+            },
+          },
+        ],
+        tool_choice: { type: "function", function: { name: "return_verification" } },
+        temperature: 0,
+      }
+    );
+    const tc = ai.choices?.[0]?.message?.tool_calls?.[0];
+    if (!tc) return { success: false, error: "No tool call returned" };
+    const data = typeof tc.function.arguments === "string" ? JSON.parse(tc.function.arguments) : tc.function.arguments;
+    return { success: true, data };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "Verify failed" };
+  }
+}
+
+// ---------- Tool 10: search_paper (RAG retrieval) ----------
+export function search_paper(args: { text: string; query: string; topK?: number }): ToolResult<{ chunks: Array<{ text: string; score: number }> }> {
+  try {
+    const k = args.topK ?? 3;
+    const chunks = chunkText(args.text, 500);
+    const queryWords = args.query.toLowerCase().split(/\W+/).filter((w) => w.length > 2);
+
+    const scored = chunks.map((chunk) => {
+      const lc = chunk.toLowerCase();
+      let score = 0;
+      for (const w of queryWords) {
+        const matches = (lc.match(new RegExp(`\\b${w}\\b`, "g")) || []).length;
+        score += matches;
+      }
+      return { text: chunk, score };
+    });
+
+    const top = scored.sort((a, b) => b.score - a.score).slice(0, k).filter((c) => c.score > 0);
+    return { success: true, data: { chunks: top.length > 0 ? top : scored.slice(0, k) } };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "Search failed" };
+  }
+}
+
+function chunkText(text: string, size: number): string[] {
+  const words = text.split(/\s+/);
+  const chunks: string[] = [];
+  for (let i = 0; i < words.length; i += size) {
+    chunks.push(words.slice(i, i + size).join(" "));
+  }
+  return chunks;
+}
+
+function stripHtml(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<nav[\s\S]*?<\/nav>/gi, "")
+    .replace(/<header[\s\S]*?<\/header>/gi, "")
+    .replace(/<footer[\s\S]*?<\/footer>/gi, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#?\w+;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// ---------- Tool registry exposed to the LLM ----------
+export const ANALYSIS_TOOL_SCHEMAS = [
+  {
+    type: "function",
+    function: {
+      name: "extract_pdf_text",
+      description: "Extract raw text from an uploaded PDF. Use FIRST when input is a PDF.",
+      parameters: { type: "object", properties: { pdfBase64: { type: "string" } }, required: ["pdfBase64"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "fetch_arxiv_paper",
+      description: "Fetch paper text and metadata from an arXiv URL.",
+      parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "fetch_doi_metadata",
+      description: "Resolve a DOI via Crossref to get title, authors, and abstract.",
+      parameters: { type: "object", properties: { doi: { type: "string" } }, required: ["doi"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "segment_sections",
+      description: "Classify text into Abstract/Introduction/Methods/Results/Discussion/Conclusion sections. Returns title and authors too.",
+      parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "extract_entities",
+      description: "Extract methods, datasets, findings, and key terms from the paper.",
+      parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "generate_tldr",
+      description: "Generate a 5-7 line TL;DR summary of the paper.",
+      parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "generate_bullets",
+      description: "Generate a structured bullet-point summary (contributions, methods, results, applications).",
+      parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "verify_claims",
+      description: "Verify a summary against the source paper. Returns a confidence score (0-1) and issues.",
+      parameters: {
+        type: "object",
+        properties: { sourceText: { type: "string" }, summary: { type: "string" } },
+        required: ["sourceText", "summary"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "finish",
+      description: "Call this when analysis is complete. Pass the final paperData (title/authors/sections), summaries (tldr, bullets, sections array), insights, and confidenceScore.",
+      parameters: {
+        type: "object",
+        properties: {
+          paperData: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              authors: { type: "array", items: { type: "string" } },
+              sections: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    title: { type: "string" },
+                    content: { type: "string" },
+                    type: { type: "string", enum: ["abstract", "introduction", "methods", "results", "discussion", "conclusion", "other"] },
+                  },
+                  required: ["title", "content", "type"],
+                },
+              },
+            },
+            required: ["title", "authors", "sections"],
+          },
+          summaries: {
+            type: "object",
+            properties: {
+              tldr: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+              bullets: {
+                type: "object",
+                properties: {
+                  contributions: { type: "array", items: { type: "string" } },
+                  methods: { type: "array", items: { type: "string" } },
+                  results: { type: "array", items: { type: "string" } },
+                  applications: { type: "array", items: { type: "string" } },
+                },
+                required: ["contributions", "methods", "results", "applications"],
+              },
+              sections: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: { sectionTitle: { type: "string" }, summary: { type: "string" } },
+                  required: ["sectionTitle", "summary"],
+                },
+              },
+            },
+            required: ["tldr", "bullets", "sections"],
+          },
+          insights: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                type: { type: "string", enum: ["method", "dataset", "finding", "term"] },
+                value: { type: "string" },
+                context: { type: "string" },
+              },
+              required: ["type", "value", "context"],
+            },
+          },
+          confidenceScore: { type: "number" },
+        },
+        required: ["paperData", "summaries", "insights", "confidenceScore"],
+      },
+    },
+  },
+];
+
+export const CHAT_TOOL_SCHEMAS = [
+  {
+    type: "function",
+    function: {
+      name: "search_paper",
+      description: "Semantic-style search inside the paper. Returns the top relevant text chunks. Use this BEFORE answering questions about the paper.",
+      parameters: {
+        type: "object",
+        properties: { query: { type: "string" }, topK: { type: "number" } },
+        required: ["query"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "answer",
+      description: "Provide the final answer to the user once you have enough context.",
+      parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    },
+  },
+];

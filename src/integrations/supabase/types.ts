@@ -14,7 +14,101 @@ export type Database = {
   }
   public: {
     Tables: {
-      [_ in never]: never
+      agent_runs: {
+        Row: {
+          created_at: string
+          duration_ms: number
+          error_message: string | null
+          final_output: Json | null
+          goal: string
+          id: string
+          paper_id: string | null
+          status: string
+          total_tokens: number
+          total_tool_calls: number
+          trace: Json
+        }
+        Insert: {
+          created_at?: string
+          duration_ms?: number
+          error_message?: string | null
+          final_output?: Json | null
+          goal?: string
+          id?: string
+          paper_id?: string | null
+          status?: string
+          total_tokens?: number
+          total_tool_calls?: number
+          trace?: Json
+        }
+        Update: {
+          created_at?: string
+          duration_ms?: number
+          error_message?: string | null
+          final_output?: Json | null
+          goal?: string
+          id?: string
+          paper_id?: string | null
+          status?: string
+          total_tokens?: number
+          total_tool_calls?: number
+          trace?: Json
+        }
+        Relationships: [
+          {
+            foreignKeyName: "agent_runs_paper_id_fkey"
+            columns: ["paper_id"]
+            isOneToOne: false
+            referencedRelation: "papers"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      papers: {
+        Row: {
+          authors: string[]
+          confidence_score: number | null
+          created_at: string
+          full_text: string
+          id: string
+          insights: Json
+          sections: Json
+          source_ref: string | null
+          source_type: string
+          summaries: Json
+          title: string
+          updated_at: string
+        }
+        Insert: {
+          authors?: string[]
+          confidence_score?: number | null
+          created_at?: string
+          full_text?: string
+          id?: string
+          insights?: Json
+          sections?: Json
+          source_ref?: string | null
+          source_type?: string
+          summaries?: Json
+          title?: string
+          updated_at?: string
+        }
+        Update: {
+          authors?: string[]
+          confidence_score?: number | null
+          created_at?: string
+          full_text?: string
+          id?: string
+          insights?: Json
+          sections?: Json
+          source_ref?: string | null
+          source_type?: string
+          summaries?: Json
+          title?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
     }
     Views: {
       [_ in never]: never
