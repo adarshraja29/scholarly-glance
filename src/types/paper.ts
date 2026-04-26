@@ -46,3 +46,25 @@ export interface ChatMessage {
 
 export type SummaryType = 'tldr' | 'bullets' | 'sections';
 export type ProcessingStep = 'idle' | 'uploading' | 'extracting' | 'segmenting' | 'summarizing' | 'complete' | 'error';
+
+export type TraceEvent =
+  | { kind: 'thought'; agent: string; text: string; ts: number }
+  | { kind: 'tool_call'; agent: string; tool: string; args: any; ts: number }
+  | { kind: 'tool_result'; agent: string; tool: string; success: boolean; preview: string; ts: number }
+  | { kind: 'final'; agent: string; text: string; ts: number };
+
+export interface CitationCheck {
+  supported: boolean;
+  confidence: number;
+  evidence: string;
+  explanation: string;
+}
+
+export interface LiteratureResult {
+  title: string;
+  authors: string[];
+  year: number | null;
+  abstract: string;
+  url: string;
+  venue: string;
+}
