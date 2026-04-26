@@ -67,7 +67,12 @@ serve(async (req) => {
       log({ kind: "tool_call", agent: "Retriever", tool: "search_literature", args: { query, limit: 5 } });
       const lit = await search_literature({ query, limit: 5 });
       log({ kind: "tool_result", agent: "Retriever", tool: "search_literature", success: lit.success, preview: preview(lit.data ?? lit.error) });
-      if (!lit.success) throw new Error(lit.error);
+      if (!lit.success) {
+        log({ kind: "final", agent: "Planner", text: `Search failed: ${lit.error}` });
+        return new Response(JSON.stringify({
+          mode, results: [], brief: "", error: lit.error, trace, durationMs: Date.now() - t0,
+        }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
 
       log({ kind: "thought", agent: "Summarizer", text: `Synthesizing ${lit.data!.results.length} abstracts into a brief.` });
       const corpus = lit.data!.results
