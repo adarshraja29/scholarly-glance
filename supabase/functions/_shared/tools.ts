@@ -39,9 +39,10 @@ async function callLLM(
 }
 
 // ---------- Tool 1: extract_pdf_text ----------
-export function extract_pdf_text(args: { pdfBase64: string }): ToolResult<{ text: string; chars: number }> {
+// Naive regex extractor — fast but only works for simple uncompressed PDFs.
+function extract_pdf_text_native(pdfBase64: string): ToolResult<{ text: string; chars: number }> {
   try {
-    const pdfBytes = Uint8Array.from(atob(args.pdfBase64), (c) => c.charCodeAt(0));
+    const pdfBytes = Uint8Array.from(atob(pdfBase64), (c) => c.charCodeAt(0));
     const decoder = new TextDecoder("latin1");
     const raw = decoder.decode(pdfBytes);
     const text: string[] = [];
@@ -63,19 +64,77 @@ export function extract_pdf_text(args: { pdfBase64: string }): ToolResult<{ text
       }
     }
 
-    if (text.length < 10) {
-      const ascii = raw.match(/[A-Za-z][A-Za-z0-9\s.,;:!?'"()\-]{20,}/g) || [];
-      text.push(...ascii);
-    }
-
     const result = text.join(" ").replace(/\\n/g, "\n").replace(/\\r/g, "").replace(/\s+/g, " ").trim();
-    if (!result || result.length < 50) {
-      return { success: false, error: "Could not extract meaningful text from PDF." };
-    }
     return { success: true, data: { text: result, chars: result.length } };
   } catch (e) {
     return { success: false, error: e instanceof Error ? e.message : "PDF parse failed" };
   }
+}
+
+// Vision/document extraction via Gemini (handles scanned, compressed, and complex PDFs).
+async function extract_pdf_text_vision(pdfBase64: string): Promise<ToolResult<{ text: string; chars: number }>> {
+  try {
+    const resp = await fetch(AI_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${LOVABLE_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "google/gemini-2.5-flash",
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Extract ALL readable text from this research paper PDF. Preserve section headings (Abstract, Introduction, Methods, Results, Discussion, Conclusion, References) on their own lines. Include the FULL body text of every section, not just the abstract. Return only the extracted text, no commentary.",
+              },
+              {
+                type: "file",
+                file: { filename: "paper.pdf", file_data: `data:application/pdf;base64,${pdfBase64}` },
+              },
+            ],
+          },
+        ],
+        temperature: 0,
+      }),
+    });
+    if (!resp.ok) {
+      const t = await resp.text();
+      return { success: false, error: `Vision extraction failed (${resp.status}): ${t.slice(0, 200)}` };
+    }
+    const json = await resp.json();
+    const text: string = json?.choices?.[0]?.message?.content?.toString().trim() || "";
+    if (text.length < 200) return { success: false, error: "Vision extraction returned too little text" };
+    return { success: true, data: { text, chars: text.length } };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "Vision extraction crashed" };
+  }
+}
+
+export async function extract_pdf_text(args: { pdfBase64: string }): Promise<ToolResult<{ text: string; chars: number; method?: string }>> {
+  // Try fast native first.
+  const native = extract_pdf_text_native(args.pdfBase64);
+  const nativeText = native.success ? native.data!.text : "";
+  const letters = (nativeText.match(/[A-Za-z]/g) || []).length;
+  const goodNative = nativeText.length > 1500 && letters > 800;
+
+  if (goodNative) {
+    return { success: true, data: { text: nativeText, chars: nativeText.length, method: "native" } };
+  }
+
+  // Fallback: Gemini vision/document understanding.
+  const vision = await extract_pdf_text_vision(args.pdfBase64);
+  if (vision.success) {
+    return { success: true, data: { ...vision.data!, method: "vision" } };
+  }
+
+  // Last resort: return whatever native got, if anything.
+  if (nativeText.length >= 50) {
+    return { success: true, data: { text: nativeText, chars: nativeText.length, method: "native-poor" } };
+  }
+  return { success: false, error: vision.error || native.error || "PDF extraction failed" };
 }
 
 // ---------- Tool 2: fetch_arxiv_paper ----------
@@ -118,7 +177,7 @@ export async function fetch_pdf_from_url(args: { url: string }): Promise<ToolRes
       let bin = "";
       for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
       const b64 = btoa(bin);
-      const extracted = extract_pdf_text({ pdfBase64: b64 });
+      const extracted = await extract_pdf_text({ pdfBase64: b64 });
       if (!extracted.success) return { success: false, error: extracted.error };
       return { success: true, data: { text: `Source: ${url}\n\n${extracted.data!.text}`, chars: extracted.data!.chars, source: url } };
     }

@@ -104,7 +104,7 @@ serve(async (req) => {
     let paperText = "";
     if (pdfBase64) {
       log({ kind: "tool_call", agent: "Retriever", tool: "extract_pdf_text", args: { sizeKB: Math.round(pdfBase64.length * 0.75 / 1024) } });
-      const r = extract_pdf_text({ pdfBase64 });
+      const r = await extract_pdf_text({ pdfBase64 });
       log({ kind: "tool_result", agent: "Retriever", tool: "extract_pdf_text", success: r.success, preview: preview(r.success ? `${r.data!.chars} chars` : r.error) });
       if (!r.success) throw new Error(r.error);
       paperText = r.data!.text;
