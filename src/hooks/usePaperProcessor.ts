@@ -1,6 +1,6 @@
 import { useState, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
-import type { PaperData, Summaries, KeyInsight, ChatMessage, ProcessingStep } from '@/types/paper';
+import type { PaperData, Summaries, KeyInsight, ChatMessage, ProcessingStep, TraceEvent, CitationCheck, LiteratureResult } from '@/types/paper';
 import { toast } from 'sonner';
 
 export function usePaperProcessor() {
@@ -11,6 +11,10 @@ export function usePaperProcessor() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isChatLoading, setIsChatLoading] = useState(false);
   const [confidenceScore, setConfidenceScore] = useState<number | null>(null);
+  const [trace, setTrace] = useState<TraceEvent[]>([]);
+  const [citationCheck, setCitationCheck] = useState<CitationCheck | null>(null);
+  const [literature, setLiterature] = useState<{ results: LiteratureResult[]; brief: string; query: string } | null>(null);
+  const [isSearchingLit, setIsSearchingLit] = useState(false);
 
   const processFile = useCallback(async (file: File) => {
     try {
@@ -19,6 +23,8 @@ export function usePaperProcessor() {
       setInsights([]);
       setChatMessages([]);
       setConfidenceScore(null);
+      setTrace([]);
+      setCitationCheck(null);
 
       // Read file as base64
       const base64 = await new Promise<string>((resolve, reject) => {
@@ -33,9 +39,8 @@ export function usePaperProcessor() {
 
       setStep('extracting');
 
-      // Call edge function to parse PDF and generate summaries
-      const { data, error } = await supabase.functions.invoke('process-paper', {
-        body: { pdfBase64: base64, fileName: file.name },
+      const { data, error } = await supabase.functions.invoke('agent-orchestrator', {
+        body: { mode: 'paper_analysis', pdfBase64: base64 },
       });
 
       if (error) throw error;
@@ -45,6 +50,8 @@ export function usePaperProcessor() {
       setSummaries(data.summaries);
       setInsights(data.insights || []);
       setConfidenceScore(data.confidenceScore ?? null);
+      setTrace(data.trace || []);
+      setCitationCheck(data.citationCheck ?? null);
       setStep('complete');
       toast.success('Paper processed successfully!');
     } catch (err: any) {
@@ -61,11 +68,13 @@ export function usePaperProcessor() {
       setInsights([]);
       setChatMessages([]);
       setConfidenceScore(null);
+      setTrace([]);
+      setCitationCheck(null);
 
       setStep('extracting');
 
-      const { data, error } = await supabase.functions.invoke('process-paper', {
-        body: { url },
+      const { data, error } = await supabase.functions.invoke('agent-orchestrator', {
+        body: { mode: 'paper_analysis', url },
       });
 
       if (error) throw error;
@@ -75,12 +84,34 @@ export function usePaperProcessor() {
       setSummaries(data.summaries);
       setInsights(data.insights || []);
       setConfidenceScore(data.confidenceScore ?? null);
+      setTrace(data.trace || []);
+      setCitationCheck(data.citationCheck ?? null);
       setStep('complete');
       toast.success('Paper processed successfully!');
     } catch (err: any) {
       console.error('Processing error:', err);
       setStep('error');
       toast.error(err.message || 'Failed to process paper');
+    }
+  }, []);
+
+  const searchLiterature = useCallback(async (query: string) => {
+    setIsSearchingLit(true);
+    setLiterature(null);
+    try {
+      const { data, error } = await supabase.functions.invoke('agent-orchestrator', {
+        body: { mode: 'literature_search', query },
+      });
+      if (error) throw error;
+      if (data.error) throw new Error(data.error);
+      setLiterature({ results: data.results || [], brief: data.brief || '', query });
+      setTrace(data.trace || []);
+      toast.success(`Found ${data.results?.length || 0} papers`);
+    } catch (err: any) {
+      console.error('Literature search error:', err);
+      toast.error(err.message || 'Search failed');
+    } finally {
+      setIsSearchingLit(false);
     }
   }, []);
 
@@ -120,6 +151,9 @@ export function usePaperProcessor() {
     setChatMessages([]);
     setIsChatLoading(false);
     setConfidenceScore(null);
+    setTrace([]);
+    setCitationCheck(null);
+    setLiterature(null);
   }, []);
 
   return {
@@ -130,9 +164,14 @@ export function usePaperProcessor() {
     chatMessages,
     isChatLoading,
     confidenceScore,
+    trace,
+    citationCheck,
+    literature,
+    isSearchingLit,
     processFile,
     processUrl,
     chatWithPaper,
+    searchLiterature,
     reset,
   };
 }
