@@ -1,106 +1,64 @@
-## 🎯 Theme Lock: AI Agent (Tool-Using LLM Agent)
 
-Every part of PaperLens — backend, UI, report — will be reframed around this one theme. The LLM (Gemini via Lovable AI Gateway) becomes the **"brain"** that autonomously decides which **tools** to call to analyze a paper, in a multi-step ReAct-style loop.
+## Beef up Section Summaries and TL;DR
 
-This single theme cleanly maps to your report's "Types of AI" section: it IS Agentic AI + LLM-Based AI, and we'll explain how it relates to the other types (Cognitive, Generative, etc.) for completeness.
+**What is TL;DR?** *"Too Long; Didn't Read"* — a short plain-language gist of the whole paper so you grasp it in ~10 seconds. Today ours is just 5–7 lines of generic prose. We'll upgrade it into a *structured* mini-brief.
 
----
-
-## 🧠 The Agent Architecture
-
-**Agent = LLM + Tools + Memory + Loop**
-
-The agent has access to a **toolbox** and decides step-by-step which tool to invoke. Each tool call + observation is logged and shown live in the UI as an "Agent Trace" — the killer demo feature.
-
-### Tools the Agent Can Call
-1. `extract_pdf_text` — parse uploaded PDF bytes into raw text
-2. `fetch_arxiv_paper` — fetch arXiv abstract/metadata by ID or URL
-3. `fetch_doi_metadata` — resolve DOI via Crossref API
-4. `segment_sections` — classify text into Abstract / Intro / Methods / Results / Discussion / Conclusion
-5. `summarize_section` — focused summary for one section
-6. `extract_entities` — pull out methods, datasets, key terms, metrics
-7. `generate_tldr` — 5–7 line abstract-style summary
-8. `generate_bullets` — structured bullet summary
-9. `verify_claims` — re-read the paper and check that summaries don't hallucinate (returns confidence)
-10. `search_paper` — semantic search inside the paper for chat (RAG retrieval tool)
-
-### Agent Loop (ReAct pattern)
-```
-THOUGHT → ACTION (tool call) → OBSERVATION → THOUGHT → ... → FINAL ANSWER
-```
-A real loop in the edge function: the LLM responds with a tool_call, we execute the tool, append the result back into messages, call the LLM again, repeat until it returns a final answer (max ~8 iterations).
+**What's wrong today**
+- `summarize_section` (in `supabase/functions/_shared/tools.ts`) is told *"2–4 concise sentences"* and only fed the first **4000 chars** of each section → output feels thin.
+- `generate_tldr` returns a single blob of 5–7 lines with no structure.
+- The UI (`SummariesPanel.tsx`) just dumps raw text.
 
 ---
 
-## 🛠 Implementation Phases
+### Backend — `supabase/functions/_shared/tools.ts`
 
-### Phase 1 — Agent Core (backend)
-- **New edge function `agent-orchestrator`** runs the ReAct loop and streams trace events via SSE
-- All 10 tools as TypeScript functions in `supabase/functions/_shared/tools.ts`
-- Each tool returns `{ success, data, error }` so the agent can self-correct
-- Model: `google/gemini-3-flash-preview`
-- Streams every step (`thought`, `tool_call`, `tool_result`, `final`) as SSE events
+**1. Upgrade `summarize_section`** for richer multi-paragraph output:
+- Input window 4000 → **12000 chars**.
+- New prompt: *"Write a detailed 6–10 sentence summary across 2 short paragraphs. Cover (a) what this section does/argues, (b) key methods or evidence, (c) specific numbers/results/definitions, (d) how it connects to the rest of the paper. Preserve exact figures, dataset names, technical terms. Do NOT be vague."*
+- Temperature 0.3.
 
-### Phase 2 — Agent Trace UI (the "wow" feature)
-New `AgentTracePanel.tsx` showing live, terminal-style:
+**2. Upgrade `generate_tldr`** into a structured TL;DR via tool-calling:
+- `headline` — 1 punchy sentence (core takeaway)
+- `problem` — gap/question (1–2 sentences)
+- `approach` — method in plain English (1–2 sentences)
+- `keyFindings` — array of 3–4 short bullets, numbers preserved
+- `whyItMatters` — impact / applications (1–2 sentences)
+- Input window 12000 → **16000 chars**, include title + authors for grounding.
+- Also produce a flattened `text` (joined version) for back-compat.
+
+**3. Update `finalize` tool schema** (~lines 670–700) so `tldr` accepts the new fields plus existing `text`.
+
+### Types — `src/types/paper.ts`
+```ts
+export interface TldrSummary {
+  text: string;
+  headline?: string;
+  problem?: string;
+  approach?: string;
+  keyFindings?: string[];
+  whyItMatters?: string;
+}
 ```
-🧠 Thought: "I need to extract the text first"
-🔧 Tool: extract_pdf_text({fileSize: 245KB})
-✅ Observation: 8,432 characters extracted
-🧠 Thought: "Now I'll segment the sections..."
-...
-🎯 Final Answer: Analysis complete (5 sections, 12 insights, confidence 0.94)
-```
-- Animated step-by-step rendering (framer-motion)
-- Color-coded (thought / action / observation / final)
-- Total tokens, total tool calls, total time
-- Visually proves it's an agent — perfect for report screenshots
 
-### Phase 3 — Chat Becomes a Mini-Agent Too
-Refactor `chat-with-paper` to also be agentic:
-- Tools available during chat: `search_paper`, `get_section`, `extract_numbers`, `compare_claims`
-- Inline trace under each chat answer: "Used 2 tools: search_paper, get_section"
-- Demonstrates **tool-using agent doing RAG** — strongest possible match to your theme
+### UI — `src/components/SummariesPanel.tsx`
 
-### Phase 4 — Persistence & History (Lovable Cloud)
-- Table `agent_runs` — full trace for replay
-- Table `papers` — processed papers
-- Public access (no auth) for the demo, RLS allowing anonymous insert/select
-- Lets you re-open old runs and screenshot them for the report
+**TL;DR tab** — render structured fields when present:
+- Large Playfair headline at top.
+- Labeled blocks (small uppercase labels): *Problem*, *Approach*, *Why it matters*.
+- *Key Findings* as bulleted list with primary-color bullets.
+- Fall back to plain `text` if structured fields missing.
 
-### Phase 5 — Performance Metrics Dashboard (report section #9)
-New `/metrics` route showing:
-- Agent stats: avg tool calls per run, success rate, avg tokens, avg latency
-- Tool usage breakdown bar chart
-- Confidence score distribution histogram
-- Self-correction rate (how often `verify_claims` triggered a re-summarization)
+**By Section tab** — richer cards:
+- `whitespace-pre-wrap` + `leading-relaxed` so paragraphs render properly.
+- Small word-count badge per section.
+- Collapse/expand ("Read more") for sections > ~400 chars.
 
-### Phase 6 — Re-skin & Messaging
-- Hero: "PaperLens — A Tool-Using LLM Agent for Scientific Literature"
-- "How the Agent Works" diagram on landing (LLM brain → toolbox → loop)
-- Footer badge: "Powered by an Agentic AI loop with 10 tools"
-- README matching the single-theme narrative
+`getSummaryText()` (Copy/Download) updated to flatten the new TL;DR structure cleanly.
 
----
+### Deployment
+- Redeploy `agent-orchestrator` (imports updated tools).
+- No DB migration — `summaries` is already `jsonb`.
 
-## 📋 What This Gives You for the Report
-
-| Report Section | What we deliver |
-|---|---|
-| 3. Types of AI | Explanation of all types + justification for picking **AI Agent / LLM Agent** |
-| 4. Literature Survey | ReAct, Toolformer, AutoGen, LangChain agents |
-| 5. Problem Statement | Researchers drown in papers → need an autonomous agent |
-| 6. AI Approach | Tool-using LLM agent with ReAct loop |
-| 7. Data Preparation | PDF parsing + arXiv/DOI fetching as tools |
-| 8. Implementation | Full agent loop + 10 tools + UI trace (screenshots) |
-| 9. Performance Metrics | Live metrics dashboard numbers |
-| 10. Result/Output | Screenshots of agent trace + final summaries |
-| 11. Conclusion | Agentic vs single-shot reflection |
-
----
-
-## ❓ One Decision Needed
-
-Go **all 6 phases at once** (big upgrade, one long generation), or **Phase 1 + 2 first** (agent core + trace UI — the wow factor) then layer on 3–6?
-
-Recommended: **Phase 1 + 2 first** — gets the demo working fast, then add persistence and metrics. Say the word if you want everything at once.
+### Expected result
+- **TL;DR** becomes a structured mini-brief (headline + problem + approach + 3–4 findings + impact) instead of a plain paragraph.
+- **Each section summary** becomes ~2 short paragraphs (6–10 sentences) with concrete numbers and terms preserved, instead of a thin 2–4 sentence blurb.
