@@ -177,7 +177,7 @@ export async function fetch_pdf_from_url(args: { url: string }): Promise<ToolRes
       let bin = "";
       for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
       const b64 = btoa(bin);
-      const extracted = extract_pdf_text({ pdfBase64: b64 });
+      const extracted = await extract_pdf_text({ pdfBase64: b64 });
       if (!extracted.success) return { success: false, error: extracted.error };
       return { success: true, data: { text: `Source: ${url}\n\n${extracted.data!.text}`, chars: extracted.data!.chars, source: url } };
     }
