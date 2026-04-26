@@ -96,6 +96,108 @@ export async function fetch_arxiv_paper(args: { url: string }): Promise<ToolResu
   }
 }
 
+// ---------- Tool 2b: fetch_pdf_from_url (autonomous PDF fetch from any URL) ----------
+export async function fetch_pdf_from_url(args: { url: string }): Promise<ToolResult<{ text: string; chars: number; source: string }>> {
+  try {
+    let url = args.url.trim();
+    // Normalize arXiv abs → pdf
+    const arxivAbs = url.match(/arxiv\.org\/abs\/([\w.\/-]+)/i);
+    if (arxivAbs) url = `https://arxiv.org/pdf/${arxivAbs[1]}.pdf`;
+
+    const resp = await fetch(url, {
+      headers: { "User-Agent": "PaperLens/1.0", Accept: "application/pdf,*/*" },
+      redirect: "follow",
+    });
+    if (!resp.ok) return { success: false, error: `Fetch failed (${resp.status})` };
+    const ct = resp.headers.get("content-type") || "";
+    const buf = new Uint8Array(await resp.arrayBuffer());
+
+    const looksPdf = ct.includes("pdf") || (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46);
+    if (looksPdf) {
+      // base64 then reuse extractor
+      let bin = "";
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      const b64 = btoa(bin);
+      const extracted = extract_pdf_text({ pdfBase64: b64 });
+      if (!extracted.success) return { success: false, error: extracted.error };
+      return { success: true, data: { text: `Source: ${url}\n\n${extracted.data!.text}`, chars: extracted.data!.chars, source: url } };
+    }
+    // Fallback: HTML strip
+    const html = new TextDecoder().decode(buf);
+    const text = stripHtml(html);
+    return { success: true, data: { text: `Source: ${url}\n\n${text}`, chars: text.length, source: url } };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "URL fetch failed" };
+  }
+}
+
+// ---------- Tool 2c: search_literature (Semantic Scholar) ----------
+export async function search_literature(args: { query: string; limit?: number }): Promise<ToolResult<{ results: Array<{ title: string; authors: string[]; year: number | null; abstract: string; url: string; venue: string }> }>> {
+  try {
+    const limit = Math.min(args.limit ?? 5, 10);
+    const u = new URL("https://api.semanticscholar.org/graph/v1/paper/search");
+    u.searchParams.set("query", args.query);
+    u.searchParams.set("limit", String(limit));
+    u.searchParams.set("fields", "title,authors,year,abstract,url,venue,externalIds");
+    const resp = await fetch(u.toString(), { headers: { "User-Agent": "PaperLens/1.0" } });
+    if (!resp.ok) return { success: false, error: `Semantic Scholar returned ${resp.status}` };
+    const json = await resp.json();
+    const results = (json.data || []).map((p: any) => ({
+      title: p.title || "Untitled",
+      authors: (p.authors || []).map((a: any) => a.name).filter(Boolean),
+      year: p.year ?? null,
+      abstract: p.abstract || "",
+      url: p.url || (p.externalIds?.DOI ? `https://doi.org/${p.externalIds.DOI}` : ""),
+      venue: p.venue || "",
+    }));
+    return { success: true, data: { results } };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "Literature search failed" };
+  }
+}
+
+// ---------- Tool 9b: verify_citation (cross-check facts against source) ----------
+export async function verify_citation(args: { claim: string; sourceText: string }): Promise<ToolResult<{ supported: boolean; confidence: number; evidence: string; explanation: string }>> {
+  try {
+    // Retrieve top evidence chunks via local search
+    const retrieved = search_paper({ text: args.sourceText, query: args.claim, topK: 3 });
+    const evidenceChunks = retrieved.success ? retrieved.data!.chunks.map((c) => c.text).join("\n---\n") : args.sourceText.slice(0, 4000);
+
+    const ai = await callLLM(
+      [
+        { role: "system", content: "You are a citation verification agent. Decide if a claim is supported by the provided source evidence. Be strict: if the evidence does not directly support the claim, mark supported=false." },
+        { role: "user", content: `CLAIM:\n${args.claim}\n\nEVIDENCE:\n${evidenceChunks}` },
+      ],
+      {
+        tools: [{
+          type: "function",
+          function: {
+            name: "return_verification",
+            parameters: {
+              type: "object",
+              properties: {
+                supported: { type: "boolean" },
+                confidence: { type: "number" },
+                evidence: { type: "string", description: "Quoted evidence from source supporting/refuting the claim" },
+                explanation: { type: "string" },
+              },
+              required: ["supported", "confidence", "evidence", "explanation"],
+            },
+          },
+        }],
+        tool_choice: { type: "function", function: { name: "return_verification" } },
+        temperature: 0,
+      }
+    );
+    const tc = ai.choices?.[0]?.message?.tool_calls?.[0];
+    if (!tc) return { success: false, error: "No tool call returned" };
+    const data = typeof tc.function.arguments === "string" ? JSON.parse(tc.function.arguments) : tc.function.arguments;
+    return { success: true, data };
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : "Verify citation failed" };
+  }
+}
+
 // ---------- Tool 3: fetch_doi_metadata ----------
 export async function fetch_doi_metadata(args: { doi: string }): Promise<ToolResult<{ text: string }>> {
   try {
