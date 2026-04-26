@@ -57,7 +57,7 @@ serve(async (req) => {
   const { mode, pdfBase64, url, query } = await req.json();
   const trace: TraceEvent[] = [];
   const t0 = Date.now();
-  const log = (e: Omit<TraceEvent, "ts">) => trace.push({ ...e, ts: Date.now() - t0 } as TraceEvent);
+  const log = (e: any) => trace.push({ ...e, ts: Date.now() - t0 } as TraceEvent);
 
   try {
     // ============ MODE: literature_search (multi-agent) ============
