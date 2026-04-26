@@ -139,18 +139,57 @@ export async function search_literature(args: { query: string; limit?: number })
     u.searchParams.set("query", args.query);
     u.searchParams.set("limit", String(limit));
     u.searchParams.set("fields", "title,authors,year,abstract,url,venue,externalIds");
-    const resp = await fetch(u.toString(), { headers: { "User-Agent": "PaperLens/1.0" } });
-    if (!resp.ok) return { success: false, error: `Semantic Scholar returned ${resp.status}` };
-    const json = await resp.json();
-    const results = (json.data || []).map((p: any) => ({
-      title: p.title || "Untitled",
-      authors: (p.authors || []).map((a: any) => a.name).filter(Boolean),
-      year: p.year ?? null,
-      abstract: p.abstract || "",
-      url: p.url || (p.externalIds?.DOI ? `https://doi.org/${p.externalIds.DOI}` : ""),
-      venue: p.venue || "",
-    }));
-    return { success: true, data: { results } };
+
+    // Retry Semantic Scholar with exponential backoff on 429/5xx
+    let lastStatus = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const resp = await fetch(u.toString(), { headers: { "User-Agent": "PaperLens/1.0 (mailto:demo@paperlens.app)" } });
+      lastStatus = resp.status;
+      if (resp.ok) {
+        const json = await resp.json();
+        const results = (json.data || []).map((p: any) => ({
+          title: p.title || "Untitled",
+          authors: (p.authors || []).map((a: any) => a.name).filter(Boolean),
+          year: p.year ?? null,
+          abstract: p.abstract || "",
+          url: p.url || (p.externalIds?.DOI ? `https://doi.org/${p.externalIds.DOI}` : ""),
+          venue: p.venue || "",
+        }));
+        return { success: true, data: { results } };
+      }
+      if (resp.status !== 429 && resp.status < 500) break;
+      await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt)));
+    }
+
+    // Fallback: arXiv API (no rate-limit issues, free, no key)
+    try {
+      const arxivUrl = `http://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(args.query)}&start=0&max_results=${limit}&sortBy=submittedDate&sortOrder=descending`;
+      const r = await fetch(arxivUrl, { headers: { "User-Agent": "PaperLens/1.0" } });
+      if (r.ok) {
+        const xml = await r.text();
+        const entries = xml.split("<entry>").slice(1);
+        const results = entries.map((e) => {
+          const get = (tag: string) => {
+            const m = e.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`));
+            return m ? m[1].replace(/\s+/g, " ").trim() : "";
+          };
+          const authors = [...e.matchAll(/<name>([\s\S]*?)<\/name>/g)].map((m) => m[1].trim());
+          const link = e.match(/<id>([\s\S]*?)<\/id>/)?.[1].trim() || "";
+          const published = get("published");
+          return {
+            title: get("title"),
+            authors,
+            year: published ? parseInt(published.slice(0, 4)) : null,
+            abstract: get("summary"),
+            url: link,
+            venue: "arXiv",
+          };
+        });
+        if (results.length > 0) return { success: true, data: { results } };
+      }
+    } catch (_) { /* ignore, fall through */ }
+
+    return { success: false, error: `Semantic Scholar returned ${lastStatus} and arXiv fallback found no results. Try again in a moment.` };
   } catch (e) {
     return { success: false, error: e instanceof Error ? e.message : "Literature search failed" };
   }
